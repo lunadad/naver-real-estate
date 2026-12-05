@@ -364,13 +364,23 @@ def disappearance_tag(row: Dict) -> str:
     return "급매"
 
 
-def list_disappeared(conn, since: str, limit: int) -> List[Dict]:
+def list_disappeared(conn, since: str, limit: int, *, region: str = "", district: str = "",
+                     bargain_only: bool = False) -> List[Dict]:
+    conditions, params = ["disappeared_at >= ?"], [since]
+    if region:
+        conditions.append("region = ?")
+        params.append(region)
+    if district:
+        conditions.append("district = ?")
+        params.append(district)
+    if bargain_only:
+        conditions.append("was_bargain = 1")
     rows = conn.execute(
         "SELECT article_no, disappeared_at, region, district, building_name, property_type, trade_type, "
         "area, floor, price, naver_url, first_seen_at, was_bargain, had_price_down, reappeared_at "
-        "FROM listing_disappearances WHERE disappeared_at >= ? "
+        f"FROM listing_disappearances WHERE {' AND '.join(conditions)} "
         "ORDER BY disappeared_at DESC, id DESC LIMIT ?",
-        (since, limit),
+        (*params, limit),
     ).fetchall()
     return [dict(r) for r in rows]
 

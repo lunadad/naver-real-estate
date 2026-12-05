@@ -1,10 +1,11 @@
-"""Hermes 플러그인: 부동산 급매 알리미 텔레그램 명령.
+"""Hermes 플러그인: 부동산 급매 알리미 텔레그램 명령과 자유 질문용 도구.
 
 ~/.hermes/plugins/real-estate 로 이 폴더를 심볼릭 링크해 설치한다. 실제 처리는 저장소의
-telegram_commands.py가 하며, 이 파일은 명령 등록과 예외 차단만 맡는다.
+telegram_commands.py(명령)·telegram_tools.py(도구)가 하며, 이 파일은 등록과 예외 차단만 맡는다.
 """
 
 import asyncio
+import json
 import logging
 import sys
 from pathlib import Path
@@ -34,7 +35,39 @@ def _wrap(handler_name: str):
     return handler
 
 
+def _tool_handler(spec_name: str):
+    def handler(args, **_kwargs):
+        try:
+            import telegram_tools
+
+            spec = next(s for s in telegram_tools.TOOL_SPECS if s["name"] == spec_name)
+            result = spec["handler"](dict(args or {}))
+        except Exception:
+            logger.exception("real-estate 도구 %s 실패", spec_name)
+            result = {"error": ERROR_REPLY}
+        return json.dumps(result, ensure_ascii=False, default=str)
+
+    return handler
+
+
+def _register_tools(ctx):
+    """자유 질문용 도구: Hermes 에이전트가 텔레그램 질문에 답할 때 호출한다."""
+    import telegram_tools
+
+    for spec in telegram_tools.TOOL_SPECS:
+        ctx.register_tool(
+            name=spec["name"], toolset="real-estate", handler=_tool_handler(spec["name"]),
+            description=spec["description"], emoji="\U0001f3e0",
+            schema={"name": spec["name"], "description": spec["description"], "parameters": spec["parameters"]},
+            default_platforms=("telegram", "cli"),
+        )
+
+
 def register(ctx):
+    try:
+        _register_tools(ctx)
+    except Exception:
+        logger.exception("real-estate 도구 등록 실패 (명령은 계속 등록)")
     ctx.register_command(
         "deals", _wrap("handle_deals"),
         description="진짜 급매 찾기: /deals 송파 20억 15%",

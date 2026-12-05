@@ -212,6 +212,23 @@ class DisappearanceAPITest(unittest.TestCase):
             self.assertIn(key, item)
         self.assertEqual(item["days_listed"], 5)
 
+    def test_region_district_and_bargain_filters_apply_before_limit(self):
+        self._dis("G1", 1, district="강남구", was_bargain=1)
+        self._dis("S1", 2, district="송파구", was_bargain=1)
+        self._dis("G2", 3, district="강남구")
+
+        def ids(query):
+            return [i["article_no"] for i in self.client.get(f"/api/disappeared?days=7&{query}").get_json()["items"]]
+
+        self.assertEqual(ids("district=강남구&limit=1"), ["G1"])
+        self.assertEqual(ids("district=강남구"), ["G1", "G2"])
+        self.assertEqual(ids("district=강남구&bargain_only=true"), ["G1"])
+        self.assertEqual(ids("region=서울특별시"), ["G1", "S1", "G2"])
+        self.assertEqual(ids("region=부산광역시"), [])
+        # 페이지용 합계는 필터와 무관하게 그대로
+        body = self.client.get("/api/disappeared?days=7&district=송파구").get_json()
+        self.assertEqual((body["total"], body["bargain_total"]), (3, 2))
+
     def _stats(self, session_id, days_ago, rows):
         when = (datetime.now() - timedelta(days=days_ago)).replace(microsecond=0)
         total = sum(c for _, _, c in rows)

@@ -81,7 +81,12 @@ def disappeared_api():
         limit = 100
     since = (_naive_now() - timedelta(days=days)).isoformat()
     with _db().get_connection() as conn:
-        rows = store.list_disappeared(conn, since, limit)
+        rows = store.list_disappeared(
+            conn, since, limit,
+            region=(request.args.get("region") or "").strip(),
+            district=(request.args.get("district") or "").strip(),
+            bargain_only=(request.args.get("bargain_only") or "").lower() == "true",
+        )
         total = conn.execute(
             "SELECT COUNT(*) AS c FROM listing_disappearances WHERE disappeared_at >= ?", (since,)
         ).fetchone()["c"]

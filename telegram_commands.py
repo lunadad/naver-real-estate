@@ -100,22 +100,28 @@ def handle_deals(raw: str, *, fetch: Callable = fetch_site,
     return "\n".join(lines)
 
 
+def find_complex(name: str, district_hint: str, fetch: Callable) -> Optional[tuple]:
+    """단지명(일부) → 매물이 가장 많은 (구, 정확한 단지명). 사이트 오류는 그대로 던진다."""
+    found = fetch("/api/listings", {"search": name, "per_page": 100}).get("listings") or []
+    pairs = [(r.get("district"), r.get("building_name")) for r in found
+             if r.get("building_name") and (not district_hint or district_hint in (r.get("district") or ""))]
+    exact = [p for p in pairs if p[1] == name]
+    candidates = Counter(exact or [p for p in pairs if name in p[1]])
+    return candidates.most_common(1)[0][0] if candidates else None
+
+
 def handle_complex(raw: str, *, fetch: Callable = fetch_site) -> str:
     tokens = (raw or "").split()
     if not tokens:
         return "사용법: /complex <단지명> [구]\n예) /complex 헬리오시티"
     name, district_hint = tokens[0], " ".join(tokens[1:])
     try:
-        found = fetch("/api/listings", {"search": name, "per_page": 100}).get("listings") or []
+        match = find_complex(name, district_hint, fetch)
     except Exception:
         return OFFLINE_REPLY
-    pairs = [(r.get("district"), r.get("building_name")) for r in found
-             if r.get("building_name") and (not district_hint or district_hint in (r.get("district") or ""))]
-    exact = [p for p in pairs if p[1] == name]
-    candidates = Counter(exact or [p for p in pairs if name in p[1]])
-    if not candidates:
+    if not match:
         return f"'{name}' 단지의 급매를 찾지 못했습니다."
-    district, building = candidates.most_common(1)[0][0]
+    district, building = match
     try:
         data = fetch("/api/complex", {"district": district, "building_name": building})
     except Exception as exc:
