@@ -5,3 +5,10 @@ author: naver-real-estate
 kind: standalone
 platforms:
   - macos
+provides_tools:
+  - real_estate_search_listings
+  - real_estate_complex_summary
+  - real_estate_listing_detail
+  - real_estate_market_overview
+  - real_estate_disappeared_listings
+  - real_estate_weekly_report

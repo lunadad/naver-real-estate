@@ -195,6 +195,13 @@ class ToolSpecTest(unittest.TestCase):
             self.assertEqual(spec["parameters"]["type"], "object")
             self.assertTrue(callable(spec["handler"]))
 
+    def test_manifest_declares_every_tool(self):
+        # Hermes는 plugin.yaml provides_tools에 없는 도구를 검증에서 거부한다
+        manifest = (ROOT / "integrations" / "hermes" / "real-estate" / "plugin.yaml").read_text(encoding="utf-8")
+        declared = manifest.split("provides_tools:", 1)[1].split()
+        declared = [token for token in declared if token != "-"]
+        self.assertEqual(sorted(declared), sorted(spec["name"] for spec in tools.TOOL_SPECS))
+
 
 if __name__ == "__main__":
     unittest.main()
