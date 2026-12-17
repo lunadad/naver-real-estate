@@ -1,7 +1,7 @@
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
-from scripts.check_crawl_freshness import build_problems, crawled_today
+from scripts.check_crawl_freshness import build_problems, crawled_today, target_day
 
 TODAY = date(2026, 12, 2)
 
@@ -25,6 +25,21 @@ class CrawledTodayTest(unittest.TestCase):
         self.assertFalse(crawled_today({}, TODAY))
         self.assertFalse(crawled_today(status("2026-12-02T09:00:00+09:00", "failed"), TODAY))
         self.assertFalse(crawled_today(status("not-a-date"), TODAY))
+
+
+class TargetDayTest(unittest.TestCase):
+    # GitHub 예약 실행은 몇 시간씩 밀린다 — 마지막 슬롯(16시)이 끝나기 전이면 전날을 검사한다
+    KST = timezone(timedelta(hours=9))
+
+    def test_after_last_slot_checks_today(self):
+        self.assertEqual(target_day(datetime(2026, 12, 17, 19, 0, tzinfo=self.KST)), date(2026, 12, 17))
+
+    def test_delayed_run_past_midnight_checks_yesterday(self):
+        # 12/17 16:23 UTC = 12/18 01:23 KST — 12/18 크롤은 아직 시작 전
+        self.assertEqual(target_day(datetime(2026, 12, 17, 16, 23, tzinfo=timezone.utc)), date(2026, 12, 17))
+
+    def test_before_last_slot_checks_yesterday(self):
+        self.assertEqual(target_day(datetime(2026, 12, 18, 10, 40, tzinfo=self.KST)), date(2026, 12, 17))
 
 
 class BuildProblemsTest(unittest.TestCase):

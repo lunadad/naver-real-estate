@@ -1,4 +1,4 @@
-"""오늘(KST) 크롤링이 성공했는지 공개 API로 확인하고, 없으면 텔레그램으로 알린다.
+"""그날(KST) 크롤링이 성공했는지 공개 API로 확인하고, 없으면 텔레그램으로 알린다.
 
 맥미니 밖(GitHub Actions)에서 돌린다 — 맥이 꺼지거나 재부팅돼 크롤 프로세스가
 아예 뜨지 않으면 크롤러 자신의 실패 알림도 나가지 않기 때문이다.
@@ -17,6 +17,17 @@ SITES = [
     ("주거용", "https://naver-real-estate-henna.vercel.app"),
     ("상업용", "https://naver-real-estate-v2.vercel.app"),
 ]
+# 마지막 크롤 슬롯(상업 16시)이 끝났다고 보는 시각. 이보다 이르면 전날을 검사한다.
+# GitHub 예약 실행은 몇 시간씩 밀려 KST 자정을 넘기기도 한다 (12/17·12/18 새벽 오탐).
+DAY_DONE_HOUR = 17
+
+
+def target_day(now):
+    """검사할 KST 날짜: 그날 슬롯이 다 끝났으면 오늘, 아니면 어제."""
+    local = now.astimezone(KST)
+    if local.hour >= DAY_DONE_HOUR:
+        return local.date()
+    return local.date() - timedelta(days=1)
 
 
 def crawled_today(status, today):
@@ -70,7 +81,7 @@ def send_telegram(token, chat_id, text):
 
 
 def main():
-    today = datetime.now(KST).date()
+    today = target_day(datetime.now(KST))
     problems = build_problems(SITES, today)
     if not problems:
         print(f"{today}: 두 크롤링 모두 정상")
