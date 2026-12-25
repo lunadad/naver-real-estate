@@ -1,15 +1,15 @@
-import requests
 import json
 import time
 import random
 import uuid
 import logging
 import os
-import threading
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional
+
+import fin_land
 
 try:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
@@ -28,14 +28,16 @@ Object.defineProperty(navigator, 'languages', { get: () => ['ko-KR', 'ko', 'en-U
 """
 
 
-# ── JavaScript: 단일 페이지 fetch ─────────────────────────────────────────
-JS_FETCH_PAGE = """
+# ── JavaScript: fin.land API POST ─────────────────────────────────────────
+JS_POST = """
 async (args) => {
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), args.timeoutMs || 8000);
+    const timeoutId = setTimeout(() => controller.abort(), args.timeoutMs || 15000);
     try {
-        const r = await fetch("/api/articles?cortarNo=" + args.cortarNo + "&realEstateType=" + args.ptype + "&tradeType=" + args.ttype + "&tag=" + encodeURIComponent(args.tag) + "&priceType=RETAIL&sameAddressGroup=true&page=" + args.page + "&perPage=20&sortBy=RECENT&showHidden=false", {
-            headers: {"Authorization": args.token, "Accept": "application/json"},
+        const r = await fetch(args.path, {
+            method: "POST",
+            headers: {"Content-Type": "application/json", "Accept": "application/json"},
+            body: JSON.stringify(args.body),
             signal: controller.signal
         });
         if (!r.ok) return {ok: false, status: r.status};
@@ -61,24 +63,13 @@ class _TooManyFailedCombos(Exception):
     """실패 조합이 허용 비율을 넘어 남은 조합을 시도할 필요가 없음."""
 
 
+class _CrawlBlocked(Exception):
+    """네이버가 접속을 연속으로 제한해 더 요청하지 않고 멈춰야 함."""
+
+
 class NaverRealEstateCrawler:
     REGIONS_FILE = Path(__file__).resolve().parent / "data" / "regions.json"
-    API_BASE = "https://new.land.naver.com/api"
-    FASTSELL_TAG = ":::::::::FASTSELL"
-
-    PROPERTY_TYPE_MAP = {
-        "APT": "아파트",
-        "OPST": "오피스텔",
-        "VL": "빌라/연립",
-        "ABYG": "단독/다가구",
-        "OBYG": "상가/업무",
-    }
-
-    TRADE_TYPE_MAP = {
-        "A1": "매매",
-        "B1": "전세",
-        "B2": "월세",
-    }
+    SCAN_STATE_FILE = Path(__file__).resolve().parent / "logs" / "fin_scan_state.json"
 
     REGIONS = {
         "서울특별시": {
@@ -288,16 +279,13 @@ class NaverRealEstateCrawler:
     if REGIONS_FILE.exists():
         REGIONS = json.loads(REGIONS_FILE.read_text(encoding="utf-8"))
 
-    URGENT_KEYWORDS = ["급매", "급처", "급급매", "급처분", "긴급매물", "시세이하", "손해보고", "급하게"]
     PAGE_RETRY_DELAYS = (2, 5, 15)
     RATE_LIMIT_RETRY_DELAYS = (30, 60, 120)
     MAX_FAILED_COMBO_RATIO = 0.2
     MIN_LIVE_CRAWL_RATIO = float((os.getenv("MIN_LIVE_CRAWL_RATIO") or "0.5").strip())
-    TOKEN_BOOTSTRAP_URLS = [
-        "https://new.land.naver.com/complexes/867?ms=37.5209277,126.9710095,17&a=APT:PRE:ABYG:JGC&e=RETAIL&y=FASTSELL&ad=true",
-        "https://new.land.naver.com/",
-        "https://new.land.naver.com/complexes",
-    ]
+    MAX_CONSECUTIVE_BLOCKS = 3
+    MAX_PAGES_PER_DISTRICT = 1500
+    REQUEST_INTERVAL = 0.15
     BROWSER_USER_AGENT = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -307,190 +295,144 @@ class NaverRealEstateCrawler:
     def __init__(self, db):
         self.db = db
         self.last_crawl_stats = {"failed_combos": 0, "total_combos": 0, "failed_scopes": []}
-        self._auth_token = None
-        self._token_lock = threading.Lock()
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-                "Accept-Encoding": "gzip, deflate, br",
-                "Referer": "https://new.land.naver.com/",
-                "sec-ch-ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"macOS"',
-            }
-        )
+        self._scanned: Dict[str, str] = {}
+        self._blocks = 0
 
-    def _is_urgent(self, tags: list, description: str) -> bool:
-        desc_lower = (description or "").lower()
-        for tag in tags:
-            if "급" in str(tag):
-                return True
-        for kw in self.URGENT_KEYWORDS:
-            if kw in desc_lower:
-                return True
-        return False
-
-    def _format_article_price(self, article: Dict) -> str:
-        base_price = article.get("dealOrWarrantPrc") or ""
-        rent_price = article.get("rentPrc")
-        trade_type = article.get("tradeTypeCode")
-
-        if trade_type == "B2" and rent_price not in (None, ""):
-            return f"{base_price}/{rent_price}"
-
-        return base_price
-
-    def _is_price_down_article(self, article: Dict) -> bool:
-        state = str(article.get("priceChangeState") or "").upper()
-        if state in {"DOWN", "DECREASE"}:
-            return True
-        return bool(article.get("isPriceModification"))
-
-    def _fetch_page(self, page, args: Dict) -> Optional[Dict]:
-        """페이지 하나를 요청한다. 429·5xx·네트워크 오류는 대기 후 재시도한다."""
+    def _fetch_page(self, page, path: str, body: Dict):
+        """API를 한 번 호출해 result를 반환한다. 429·5xx·네트워크 오류는 대기 후 재시도한다."""
+        args = {"path": path, "body": body, "timeoutMs": 15000}
         attempt = 0
         while True:
             try:
-                response = page.evaluate(JS_FETCH_PAGE, args)
+                response = page.evaluate(JS_POST, args) or {}
             except Exception:
                 response = {"ok": False, "status": 0}
 
-            if response and response.get("ok"):
-                return response.get("data")
+            data = response.get("data") or {}
+            if response.get("ok") and data.get("isSuccess") and data.get("result") is not None:
+                self._blocks = 0
+                return data["result"]
 
-            status = int((response or {}).get("status") or 0)
+            status = int(response.get("status") or 0)
             if status == 429:
                 delays = self.RATE_LIMIT_RETRY_DELAYS
             elif status == 0 or status >= 500:
                 delays = self.PAGE_RETRY_DELAYS
             else:
-                raise PageFetchError(status)
+                delays = ()
 
             if attempt >= len(delays):
+                if status in (403, 429):
+                    self._blocks += 1
+                    if self._blocks >= self.MAX_CONSECUTIVE_BLOCKS:
+                        raise _CrawlBlocked(status)
                 raise PageFetchError(status)
+            logger.warning("요청 재시도 대기 %s초 (status=%s)", delays[attempt], status)
             time.sleep(delays[attempt])
             attempt += 1
 
-    def _fetch_combo_all_pages(
-        self, page, token, cortarNo, ptype, ttype, max_pages=100
-    ) -> Tuple[List[Dict], bool]:
-        """한 조합(지역+유형+거래)의 전 페이지를 순회, FASTSELL 태그 매물과 실패 여부를 반환."""
-        all_articles = []
+    def _verify_existing(self, page, existing: List[Dict]) -> List[Dict]:
+        """저장된 급매가 아직 올라와 있는지 묶어서 확인하고 현재 가격을 반영한다.
 
-        for pg in range(1, max_pages + 1):
-            try:
-                data = self._fetch_page(page, {
-                    "cortarNo": cortarNo,
-                    "token": token,
-                    "ptype": ptype,
-                    "ttype": ttype,
-                    "page": pg,
-                    "tag": self.FASTSELL_TAG,
-                    "timeoutMs": 8000,
-                })
-            except PageFetchError as exc:
-                logger.warning(
-                    "페이지 요청 실패로 조합 수집 중단 (%s/%s/%s page=%s status=%s)",
-                    cortarNo, ptype, ttype, pg, exc.status,
-                )
-                return all_articles, True
-
-            if not data or not data.get("articleList"):
-                break
-
-            for art in data["articleList"]:
-                tags = art.get("tagList") or []
-                desc = art.get("articleFeatureDesc") or ""
-                price_down = self._is_price_down_article(art)
-
-                if price_down and "가격인하" not in tags:
-                    tags = list(tags) + ["가격인하"]
-
-                all_articles.append({
-                    "articleNo": str(art.get("articleNo")),
-                    "articleName": art.get("articleName") or "",
-                    "tagList": tags,
-                    "desc": desc,
-                    "price": self._format_article_price(art),
-                    "area": art.get("areaName") or "",
-                    "floor": art.get("floorInfo") or "",
-                    "date": art.get("articleConfirmYmd") or "",
-                    "lat": art.get("latitude"),
-                    "lng": art.get("longitude"),
-                    "priceDown": price_down,
-                })
-
-            if not data.get("isMoreData"):
-                break
-
-            time.sleep(0.1)
-
-        return all_articles, False
-
-    def _scope_names(self, district_name, ptype_code, ttype_code) -> List[str]:
-        """listings에 저장되는 (구, 매물유형, 거래유형) 한글 이름 — 실패 범위 식별용."""
-        return [
-            district_name,
-            self.PROPERTY_TYPE_MAP.get(ptype_code, ptype_code),
-            self.TRADE_TYPE_MAP.get(ttype_code, ttype_code),
-        ]
-
-    def _to_listing(self, art, region_name, district_name, d_info, ptype_code, ttype_code) -> Dict:
-        """_fetch_combo_all_pages()가 반환한 매물을 DB 저장용 dict로 변환한다.
-
-        가격인하 태그는 _fetch_combo_all_pages()에서 이미 tagList에 붙어 있다.
-        좌표가 없는 매물은 구/시 중심 좌표로 대체한다.
+        응답에 없는 매물은 내려간 것이다. 요청이 실패한 묶음은 확인하지 못했으므로 그대로 둔다.
         """
-        ano = art["articleNo"]
-        art_lat = art.get("lat") or d_info["lat"]
-        art_lng = art.get("lng") or d_info["lng"]
-        naver_url = (
-            f"https://new.land.naver.com/complexes"
-            f"?ms={art_lat},{art_lng},16"
-            f"&a={ptype_code}&b={ttype_code}"
-            f"&articleNo={ano}"
-        )
-        return {
-            "article_no": ano,
-            "region": region_name,
-            "district": district_name,
-            "property_type": self.PROPERTY_TYPE_MAP.get(ptype_code, ptype_code),
-            "trade_type": self.TRADE_TYPE_MAP.get(ttype_code, ttype_code),
-            "price": art.get("price", ""),
-            "area": art.get("area", ""),
-            "floor": art.get("floor", ""),
-            "building_name": art.get("articleName", ""),
-            "description": art.get("desc", ""),
-            "is_urgent": True,
-            "tags": art.get("tagList", []),
-            "confirmed_date": art.get("date", ""),
-            "latitude": art_lat,
-            "longitude": art_lng,
-            "naver_url": naver_url,
-        }
+        kept = []
+        for start in range(0, len(existing), fin_land.SUMMARY_BATCH):
+            rows = existing[start:start + fin_land.SUMMARY_BATCH]
+            self.last_crawl_stats["total_combos"] += 1
+            try:
+                found = self._fetch_page(
+                    page, fin_land.SUMMARIES_PATH,
+                    fin_land.summaries_body([row["article_no"] for row in rows]),
+                )
+            except PageFetchError as exc:
+                logger.warning("기존 급매 확인 실패 (묶음 %s, status=%s)", start, exc.status)
+                self.last_crawl_stats["failed_combos"] += 1
+                kept.extend(rows)
+                continue
+            alive = {str(article["articleNumber"]): article for article in found}
+            for row in rows:
+                article = alive.get(row["article_no"])
+                if article and fin_land.is_urgent(fin_land.description_of(article)):
+                    kept.append(fin_land.refresh_listing(row, article))
+            time.sleep(self.REQUEST_INTERVAL)
+        return kept
+
+    def _collect_new(self, page, code: str, cutoff: str, listed: set, dropped: set) -> List[Dict]:
+        """구 하나를 최신순으로 읽어 새 급매를 모은다. 한 쪽이 모두 cutoff 이전이면 멈춘다.
+
+        같은 집 묶음은 대표 매물이 급매일 때 한 건으로 센다(예전 목록과 같은 기준). 이미 저장된
+        매물이 있으면 그것을 남기고, 기준에서 벗어난 저장 매물은 dropped에 넣는다.
+        """
+        articles, last_info, seed = [], None, None
+        for _ in range(self.MAX_PAGES_PER_DISTRICT):
+            result = self._fetch_page(page, fin_land.LIST_PATH, fin_land.list_body(code, last_info, seed))
+            groups = [g for g in map(fin_land.group_articles, result.get("list") or []) if g]
+            for group in groups:
+                representative = group[0]
+                numbers = list(dict.fromkeys(str(article["articleNumber"]) for article in group))
+                known = [number for number in numbers if number in listed]
+                if not fin_land.is_urgent(fin_land.description_of(representative)):
+                    dropped.update(known)
+                elif known:
+                    dropped.update(known[1:])
+                else:
+                    listed.add(numbers[0])
+                    articles.append(representative)
+            newest = max((fin_land.confirmed_on(a) for group in groups for a in group), default="")
+            if not result.get("hasNextPage") or newest < cutoff:
+                return articles
+            last_info, seed = result.get("lastInfo"), result.get("seed")
+            time.sleep(self.REQUEST_INTERVAL)
+        logger.warning("구 %s: 최대 페이지 수에 도달", code)
+        raise PageFetchError(0)
+
+    def _load_scan_dates(self) -> Dict[str, str]:
+        try:
+            return json.loads(self.SCAN_STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_scan_dates(self):
+        """저장까지 성공한 뒤에만 부른다. 실패한 구는 예전 날짜가 남아 다음에 그 뒤부터 읽는다."""
+        if not self._scanned:
+            return
+        try:
+            self.SCAN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.SCAN_STATE_FILE.with_suffix(".tmp")
+            temp.write_text(json.dumps({**self._load_scan_dates(), **self._scanned}), encoding="utf-8")
+            temp.replace(self.SCAN_STATE_FILE)
+        except OSError:
+            logger.exception("구별 수집 날짜 저장 실패 (다음 크롤링은 마지막 성공일부터 읽음)")
+
+    @staticmethod
+    def _cutoff(since: Optional[str]) -> str:
+        """지난 수집일부터 다시 읽는다. 그날 크롤링 뒤에 올라온 매물을 놓치지 않기 위해서다."""
+        return str(since)[:10] if since else ""
 
     def _crawl_with_playwright(self) -> List[Dict]:
-        """
-        Playwright 기반 급매 전용 크롤링.
-        각 지역×유형×거래 조합별로 전 페이지를 5페이지 배치로 순회하며
-        급매/가격인하 매물만 수집.
-        """
+        """기존 급매 확인 + 구별 새 급매 수집. 반환값은 현재 급매 전체 목록이다."""
         self.last_crawl_stats = {"failed_combos": 0, "total_combos": 0, "failed_scopes": []}
+        self._scanned, self._blocks = {}, 0
         if not PLAYWRIGHT_AVAILABLE:
             return []
 
-        listings = []
-        planned_combos = 0
-        attempted_scopes = set()
-        seen_articles = set()
-        prop_codes = ["APT", "OPST", "VL"]
-        trade_codes = ["A1", "B1", "B2"]
+        existing = self.db.get_latest_live_listings()
+        last_success = (self.db.get_last_successful_live_crawl() or {}).get("crawled_at")
+        scan_dates = self._load_scan_dates() if existing else {}
+        if not existing:
+            last_success = None
+        today = datetime.now().strftime("%Y-%m-%d")
+        districts = [
+            (region_name, name, info)
+            for region_name, region in self.REGIONS.items()
+            for name, info in region["districts"].items()
+        ]
+        batches = -(-len(existing) // fin_land.SUMMARY_BATCH)
+        planned = batches + len(districts)
+        listings: List[Dict] = []
 
         try:
-            logger.info("Playwright 급매 전용 크롤링 시작...")
             with sync_playwright() as p:
                 browser = p.chromium.launch(
                     headless=True,
@@ -511,125 +453,53 @@ class NaverRealEstateCrawler:
                 page = context.new_page()
                 page.set_default_timeout(60000)
                 page.add_init_script(STEALTH_INIT_SCRIPT)
+                page.goto(fin_land.HOME_URL, wait_until="domcontentloaded", timeout=45000)
 
-                # ── 토큰 포착 ──────────────────────────────
-                auth_token = [None]
+                listings = self._verify_existing(page, existing)
+                logger.info("기존 급매 확인: %s개 중 %s개 유지", len(existing), len(listings))
 
-                def on_request(req):
-                    if "new.land.naver.com/api/" in req.url:
-                        h = req.headers.get("authorization")
-                        if h:
-                            auth_token[0] = h
-
-                page.on("request", on_request)
-
-                for bootstrap_url in self.TOKEN_BOOTSTRAP_URLS:
+                listed = {row["article_no"] for row in listings}
+                dropped: set = set()
+                for index, (region_name, name, info) in enumerate(districts, 1):
+                    self.last_crawl_stats["total_combos"] += 1
+                    cutoff = self._cutoff(scan_dates.get(info["code"]) or last_success)
                     try:
-                        logger.info("토큰 부트스트랩 페이지 진입: %s", bootstrap_url)
-                        page.goto(
-                            bootstrap_url,
-                            wait_until="domcontentloaded",
-                            timeout=45000,
-                        )
-                    except PlaywrightTimeoutError:
-                        logger.warning("부트스트랩 페이지 로드 타임아웃: %s", bootstrap_url)
-                    except Exception as e:
-                        logger.warning("부트스트랩 페이지 진입 실패 (%s): %s", bootstrap_url, e)
+                        found = self._collect_new(page, info["code"], cutoff, listed, dropped)
+                    except PageFetchError as exc:
+                        logger.warning("새 급매 수집 실패 (%s, status=%s)", name, exc.status)
+                        self.last_crawl_stats["failed_combos"] += 1
+                        if self.last_crawl_stats["failed_combos"] > self.MAX_FAILED_COMBO_RATIO * planned:
+                            raise _TooManyFailedCombos()
+                        continue
+                    listings += [fin_land.to_listing(a, region_name, name, info) for a in found]
+                    self._scanned[info["code"]] = today
+                    logger.info("[%s/%s] %s %s: 새 급매 %s개",
+                                index, len(districts), region_name, name, len(found))
+                    time.sleep(self.REQUEST_INTERVAL)
 
-                    for _ in range(8):
-                        if auth_token[0]:
-                            break
-                        page.wait_for_timeout(1000)
-
-                    if auth_token[0]:
-                        break
-
-                if not auth_token[0]:
-                    logger.warning("Authorization 토큰 획득 실패")
-                    browser.close()
-                    return []
-
-                token = auth_token[0]
-                logger.info(f"토큰 획득 성공 ({token[:40]}...)")
-
-                # ── 지역별 × 유형별 급매 크롤링 ────────────
-                total_districts = sum(len(r["districts"]) for r in self.REGIONS.values())
-                planned_combos = total_districts * len(prop_codes) * len(trade_codes)
-                max_failed = self.MAX_FAILED_COMBO_RATIO * planned_combos
-                done = 0
-
-                for region_name, region_info in self.REGIONS.items():
-                    for district_name, d_info in region_info["districts"].items():
-                        done += 1
-                        district_count = 0
-
-                        for ptype_code in prop_codes:
-                            for ttype_code in trade_codes:
-                                self.last_crawl_stats["total_combos"] += 1
-                                scope = self._scope_names(district_name, ptype_code, ttype_code)
-                                attempted_scopes.add(tuple(scope))
-                                combo_failed = False
-                                try:
-                                    articles, combo_failed = self._fetch_combo_all_pages(
-                                        page, token,
-                                        d_info["code"], ptype_code, ttype_code,
-                                        max_pages=20,
-                                    )
-
-                                    for art in articles:
-                                        ano = art["articleNo"]
-                                        if ano in seen_articles:
-                                            continue
-                                        seen_articles.add(ano)
-
-                                        listings.append(self._to_listing(
-                                            art, region_name, district_name, d_info,
-                                            ptype_code, ttype_code,
-                                        ))
-                                        district_count += 1
-
-                                except Exception as e:
-                                    combo_failed = True
-                                    logger.warning(f"API 오류 ({district_name}/{ptype_code}/{ttype_code}): {e}")
-                                if combo_failed:
-                                    self.last_crawl_stats["failed_combos"] += 1
-                                    self.last_crawl_stats["failed_scopes"].append(scope)
-                                    if self.last_crawl_stats["failed_combos"] > max_failed:
-                                        raise _TooManyFailedCombos()
-
-                        logger.info(
-                            f"[{done}/{total_districts}] {region_name} {district_name}: "
-                            f"{district_count}개 급매"
-                        )
-
+                listings = [row for row in listings if row["article_no"] not in dropped]
                 browser.close()
+        except _CrawlBlocked as exc:
+            logger.error("네이버가 접속을 제한해 크롤링을 중단 (status=%s)", exc)
+            self._mark_incomplete(planned)
+            return []
         except _TooManyFailedCombos:
-            logger.error(
-                "실패한 조합이 %.0f%%를 넘어 크롤링을 조기 중단 (failed=%s, planned=%s)",
-                self.MAX_FAILED_COMBO_RATIO * 100,
-                self.last_crawl_stats["failed_combos"],
-                planned_combos,
-            )
+            logger.error("실패한 요청이 %.0f%%를 넘어 크롤링을 조기 중단", self.MAX_FAILED_COMBO_RATIO * 100)
+            self._mark_incomplete(planned)
+            return []
         except Exception as e:
             logger.error(f"Playwright 크롤링 실패: {e}")
-        finally:
-            # 중단·예외로 시도하지 못한 조합도 실패로 세어, 일부 지역만 수집된 결과가
-            # 성공으로 저장되지 않게 한다.
-            if planned_combos:
-                attempted = self.last_crawl_stats["total_combos"]
-                self.last_crawl_stats["failed_combos"] += max(0, planned_combos - attempted)
-                self.last_crawl_stats["total_combos"] = planned_combos
-                # 시도하지 못한 조합도 미완료 범위로 넘겨, 가짜 소멸 기록을 막는다.
-                for region_info in self.REGIONS.values():
-                    for district_name in region_info["districts"]:
-                        for ptype_code in prop_codes:
-                            for ttype_code in trade_codes:
-                                scope = self._scope_names(district_name, ptype_code, ttype_code)
-                                if tuple(scope) not in attempted_scopes:
-                                    self.last_crawl_stats["failed_scopes"].append(scope)
+            self._mark_incomplete(planned)
+            return []
 
         logger.info(f"급매 크롤링 완료: {len(listings)}개 급매 수집")
         return listings
+
+    def _mark_incomplete(self, planned: int):
+        """중단된 크롤링이 성공으로 저장되지 않도록 전체를 실패로 센다."""
+        self._scanned = {}
+        self.last_crawl_stats["failed_combos"] = planned
+        self.last_crawl_stats["total_combos"] = planned
 
     def generate_demo_data(self) -> List[Dict]:
         """급매 전용 데모 데이터 생성."""
@@ -743,7 +613,7 @@ class NaverRealEstateCrawler:
                     conf_date = (datetime.now() - timedelta(days=days_ago)).strftime("%Y%m%d")
 
                     search_query = f"{name} {district_name}"
-                    naver_url = f"https://new.land.naver.com/search?query={quote(search_query)}"
+                    naver_url = f"https://fin.land.naver.com/search?q={quote(search_query)}"
 
                     listings.append(
                         {
@@ -843,6 +713,7 @@ class NaverRealEstateCrawler:
                 incomplete_scopes=self.last_crawl_stats.get("failed_scopes") or None,
             )
             self.db.log_crawl(session_id, len(all_listings), urgent_count, "success", "naver")
+            self._save_scan_dates()
             return {"total": len(all_listings), "urgent": urgent_count, "source": source, "status": "success"}
 
         result = self._with_db_reconnect("live crawl persistence", persist_live_crawl)

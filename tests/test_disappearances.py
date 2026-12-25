@@ -14,7 +14,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import crawler as crawler_module  # noqa: E402
 from database import Database  # noqa: E402
 from test_price_history import make_listing  # noqa: E402
-from test_refactor_characterization import _FakePage, _FakePlaywright, _article  # noqa: E402
 
 
 class DisappearanceDBTest(unittest.TestCase):
@@ -278,55 +277,11 @@ class DisappearanceAPITest(unittest.TestCase):
 
 
 class CrawlerFailedScopesTest(unittest.TestCase):
-    TWO = {
-        "서울특별시": {
-            "districts": {
-                "강남구": {"code": "111", "lat": 37.5, "lng": 127.0},
-                "서초구": {"code": "222", "lat": 37.4, "lng": 127.2},
-            }
-        }
-    }
-
-    def _crawl(self, responses, regions):
-        page = _FakePage(responses)
-        crawler = crawler_module.NaverRealEstateCrawler(db=mock.Mock())
-        with mock.patch.object(crawler_module, "PLAYWRIGHT_AVAILABLE", True), \
-                mock.patch.object(crawler_module, "sync_playwright", create=True,
-                                  return_value=_FakePlaywright(page)), \
-                mock.patch.object(crawler_module.time, "sleep"), \
-                mock.patch.object(type(crawler), "REGIONS", regions):
-            crawler._crawl_with_playwright()
-        return crawler
-
-    def test_failed_combo_is_reported_with_korean_names(self):
-        crawler = self._crawl(
-            {("111", "OPST", "B2", 1): {"ok": False, "status": 401}}, self.TWO
-        )
-        self.assertEqual(crawler.last_crawl_stats["failed_scopes"], [["강남구", "오피스텔", "월세"]])
-        self.assertEqual(crawler.last_crawl_stats["failed_combos"], 1)
-
-    def test_no_failures_gives_empty_list(self):
-        crawler = self._crawl({("111", "APT", "A1", 1): {"articleList": [_article(1)], "isMoreData": False}},
-                              self.TWO)
-        self.assertEqual(crawler.last_crawl_stats["failed_scopes"], [])
-
-    def test_unattempted_combos_after_abort_are_listed(self):
-        responses = {
-            (c, p, t, 1): {"ok": False, "status": 401}
-            for c in ("111", "222") for p in ("APT", "OPST", "VL") for t in ("A1", "B1", "B2")
-        }
-        crawler = self._crawl(responses, self.TWO)
-        scopes = crawler.last_crawl_stats["failed_scopes"]
-        self.assertEqual(len(scopes), 18)
-        self.assertIn(["서초구", "빌라/연립", "월세"], scopes)
-        self.assertEqual(len({tuple(s) for s in scopes}), 18)
-
     def test_persist_live_crawl_passes_failed_scopes_to_insert_listings(self):
         db = mock.Mock()
         db.get_last_successful_live_crawl.return_value = None
         crawler = crawler_module.NaverRealEstateCrawler(db)
-        listing = crawler._to_listing({"articleNo": "9", "tagList": []}, "서울특별시", "강남구",
-                                      {"lat": 1, "lng": 2}, "APT", "A1")
+        listing = {"article_no": "9"}
 
         def fake_crawl():
             crawler.last_crawl_stats = {

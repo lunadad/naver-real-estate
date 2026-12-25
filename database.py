@@ -2083,6 +2083,32 @@ class Database:
             row = self._fetch_last_live_crawl(conn)
         return dict(row) if row else None
 
+    def get_latest_live_listings(self) -> List[Dict]:
+        """마지막으로 성공한 라이브 크롤링의 매물 전체를 insert_listings에 다시 넣을 수 있는 형태로 반환한다."""
+        columns = (
+            "article_no", "region", "district", "property_type", "trade_type", "price", "area", "floor",
+            "building_name", "description", "is_urgent", "tags", "confirmed_date",
+            "latitude", "longitude", "naver_url",
+        )
+        with self.get_connection() as conn:
+            last = self._fetch_last_live_crawl(conn)
+            if not last:
+                return []
+            rows = conn.execute(
+                f"SELECT {', '.join(columns)} FROM listings WHERE crawl_session = ? ORDER BY article_no",
+                (last["session_id"],),
+            ).fetchall()
+        listings = []
+        for row in rows:
+            listing = {column: row[column] for column in columns}
+            listing["article_no"] = str(listing["article_no"])
+            try:
+                listing["tags"] = json.loads(listing["tags"] or "[]")
+            except (TypeError, ValueError):
+                listing["tags"] = []
+            listings.append(listing)
+        return listings
+
     def get_recent_successful_crawls(self, limit: int = 90):
         limit = max(1, int(limit or 90))
         with self.get_connection() as conn:
