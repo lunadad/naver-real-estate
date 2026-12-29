@@ -2171,6 +2171,33 @@ class Database:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_latest_live_listings(self) -> List[Dict]:
+        """마지막으로 성공한 라이브 크롤링의 매물 전체를 insert_listings에 다시 넣을 수 있는 형태로 반환한다."""
+        columns = (
+            "article_no", "region", "district", "property_type", "trade_type", "price", "area", "floor",
+            "building_name", "description", "is_urgent", "tags", "confirmed_date",
+            "latitude", "longitude", "naver_url", "raw_property_code", "area_m2", "land_use_zone",
+            "land_category", "road_access", "premium_info", "estimated_yield_rate", "price_drop_rate",
+        )
+        last = self.get_last_successful_live_crawl()
+        if not last:
+            return []
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT {', '.join(columns)} FROM listings WHERE crawl_session = ? ORDER BY article_no",
+                (last["session_id"],),
+            ).fetchall()
+        listings = []
+        for row in rows:
+            listing = {column: row[column] for column in columns}
+            listing["article_no"] = str(listing["article_no"])
+            try:
+                listing["tags"] = json.loads(listing["tags"] or "[]")
+            except (TypeError, ValueError):
+                listing["tags"] = []
+            listings.append(listing)
+        return listings
+
     def count_commercial_listings_for_session(self, session_id: str) -> int:
         if not session_id:
             return 0
