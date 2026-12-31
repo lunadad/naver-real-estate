@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,6 +40,10 @@ class HeatmapTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        # 상대 날짜로 만든 자료가 실제 수집 범위 변경일에 걸리지 않게 한다
+        patcher = mock.patch("insights.sessions.COVERAGE_CHANGED_ON", "2000-01-01")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with self.db.get_connection() as conn:
             for table in ("listings", "crawl_history", "crawl_region_stats", "crawl_building_stats"):
                 conn.execute(f"DELETE FROM {table}")
@@ -135,6 +140,49 @@ class HeatmapTest(unittest.TestCase):
         districts = self._by_district(self._get(region=SEOUL).get_json())
         self.assertIsNone(districts["강남구"]["weekly_change_pct"])
         self.assertEqual(districts["강남구"]["total"], 4)
+
+    def test_missed_day_falls_back_to_nearest_day_and_reports_its_date(self):
+        for sid, days, total in (("s-8d", 8, 4), ("s-3d", 3, 1), ("s-now", 0, 6)):
+            self._region_stat(sid, self._session(sid, days), "강남구", total, 0)
+        self._listing("n0", "s-now", self.now.isoformat(), "강남구", None)
+        data = self._get(region=SEOUL).get_json()
+        self.assertEqual(self._by_district(data)["강남구"]["weekly_change_pct"], 50.0)  # 4 → 6
+        expected = (self.now + timedelta(hours=9) - timedelta(days=8)).date().isoformat()
+        self.assertEqual(data["compared_to"], {"date": expected, "days": 8})
+
+    def test_exact_week_wins_over_neighbouring_days(self):
+        for sid, days, total in (("s-8d", 8, 1), ("s-7d", 7, 4), ("s-6d", 6, 1), ("s-now", 0, 6)):
+            self._region_stat(sid, self._session(sid, days), "강남구", total, 0)
+        self._listing("n0", "s-now", self.now.isoformat(), "강남구", None)
+        data = self._get(region=SEOUL).get_json()
+        self.assertEqual(self._by_district(data)["강남구"]["weekly_change_pct"], 50.0)
+        self.assertEqual(data["compared_to"]["days"], 7)
+
+    def test_two_missed_days_leave_the_comparison_empty(self):
+        for sid, days in (("s-9d", 9), ("s-5d", 5), ("s-now", 0)):
+            self._region_stat(sid, self._session(sid, days), "강남구", 4, 0)
+        self._listing("n0", "s-now", self.now.isoformat(), "강남구", None)
+        data = self._get(region=SEOUL).get_json()
+        self.assertIsNone(self._by_district(data)["강남구"]["weekly_change_pct"])
+        self.assertIsNone(data["compared_to"])
+
+    def test_weekly_change_is_blank_across_a_coverage_change(self):
+        for sid, days, total in (("s-7d", 7, 4), ("s-now", 0, 8)):
+            at = self._session(sid, days)
+            for gu in ("강남구", "노원구"):
+                self._region_stat(sid, at, gu, total, 0)
+        self._listing("n0", "s-now", self.now.isoformat(), "강남구", None)
+        compared = (self.now + timedelta(hours=9) - timedelta(days=7)).date()
+        with mock.patch("insights.sessions.COVERAGE_CHANGED_ON", compared.isoformat()):
+            data = self._get(region=SEOUL).get_json()
+        self.assertIsNone(self._by_district(data)["강남구"]["weekly_change_pct"])
+        self.assertEqual(self._by_district(data)["노원구"]["weekly_change_pct"], 100.0)
+        self.assertIn("강남구", data["coverage_changed"])
+        day_before = (compared - timedelta(days=1)).isoformat()
+        with mock.patch("insights.sessions.COVERAGE_CHANGED_ON", day_before):
+            data = self._get(region=SEOUL).get_json()
+        self.assertEqual(self._by_district(data)["강남구"]["weekly_change_pct"], 100.0)
+        self.assertEqual(data["coverage_changed"], [])
 
     def test_weekly_change_is_none_when_district_missing_a_week_ago(self):
         old_at = self._session("s-old", 7)

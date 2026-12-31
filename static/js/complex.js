@@ -47,7 +47,8 @@ function renderStats(data) {
   let diffNote = '지난주 비교 데이터 없음';
   if (s.week_ago_count != null) {
     const diff = s.current_count - s.week_ago_count;
-    diffNote = `지난주 대비 ${diff > 0 ? '+' : diff < 0 ? '−' : ''}${fmtNum(Math.abs(diff))}건`;
+    const days = data.compared_to?.days ?? 7;
+    diffNote = `${days === 7 ? '지난주' : `${days}일 전`} 대비 ${diff > 0 ? '+' : diff < 0 ? '−' : ''}${fmtNum(Math.abs(diff))}건`;
   }
   const topArea = [...data.areas].sort((a, b) => b.prices.length - a.prices.length)[0];
   return `

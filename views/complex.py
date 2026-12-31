@@ -3,6 +3,7 @@
 from flask import Blueprint, jsonify, render_template, request
 
 from insights.complex import build_areas, build_stats, order_listings
+from insights import sessions
 from insights.sessions import get_latest_session, get_week_ago_session
 
 bp = Blueprint("complex_view", __name__)
@@ -49,8 +50,8 @@ def complex_api():
             return _ctx.error_response("complex not found", 404)
 
         week_ago_count = None
-        week_session = get_week_ago_session(conn, session_id, crawled_at)
-        if week_session:
+        week_session, compared_to = get_week_ago_session(conn, session_id, crawled_at)
+        if week_session and not sessions.coverage_changed(rows[0].get("region"), district, compared_to):
             row = conn.execute(
                 "SELECT total_count FROM crawl_building_stats "
                 "WHERE session_id = ? AND district = ? AND building_name = ?",
@@ -63,6 +64,7 @@ def complex_api():
         "district": district,
         "building_name": building_name,
         "stats": build_stats(rows, week_ago_count),
+        "compared_to": compared_to,
         "areas": build_areas(rows),
         "history": _ctx.build_building_history_series(district, building_name, 14),
         "listings": order_listings(rows),

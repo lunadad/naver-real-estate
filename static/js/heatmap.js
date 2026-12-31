@@ -48,6 +48,19 @@ function buildScale(districts, key) {
   return v => Math.min(4, Math.floor(((v - lo) / (hi - lo)) * 5));
 }
 
+/** 주간 증감이 어느 날과 비교한 값인지 알려준다. */
+function compareNote(data, key) {
+  if (key !== 'weekly_change_pct') return '';
+  const c = data.compared_to;
+  const text = c
+    ? `${Number(c.date.slice(5, 7))}월 ${Number(c.date.slice(8, 10))}일(${c.days}일 전)과 비교`
+    : '일주일 전 크롤링 데이터가 없어 비교할 수 없습니다.';
+  const changed = c && data.coverage_changed?.length
+    ? ` ${data.coverage_changed.join('·')}는 수집 범위가 넓어져 1월 8일부터 표시됩니다.`
+    : '';
+  return `<p class="cx-sub">${escHtml(text + changed)}</p>`;
+}
+
 function tileHref(d) {
   // 중구·서구처럼 여러 시에 같은 이름이 있어 시/도도 함께 넘긴다
   const q = new URLSearchParams({ district: d.district });
@@ -115,6 +128,7 @@ function render() {
       <label class="cx-field">지역 <select id="heatmap-region">${regionOptions}</select></label>
     </div>
     ${hasData ? '' : '<p class="cx-empty">아직 수집된 매물이 없는 지역입니다.</p>'}
+    ${compareNote(data, key)}
     <div class="cx-heat-layout">
       <section class="cx-panel" aria-label="${escHtml(data.region)} 히트맵">
         ${renderTiles(data, key)}

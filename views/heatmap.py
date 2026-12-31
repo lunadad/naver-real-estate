@@ -3,6 +3,7 @@
 from flask import Blueprint, render_template, request
 
 from insights.heatmap import DEFAULT_REGION, METRIC_DEFS, build_districts
+from insights import sessions
 from insights.sessions import get_latest_session, get_week_ago_session
 
 bp = Blueprint("heatmap_view", __name__)
@@ -37,7 +38,7 @@ def heatmap_api():
         return _ctx.error_response("unknown region", 404)
 
     db = _ctx.db
-    listing_rows, stats_now, stats_prev = [], {}, None
+    listing_rows, stats_now, stats_prev, compared_to = [], {}, None, None
     with db.get_connection() as conn:
         session_id, crawled_at = get_latest_session(db, conn)
         if session_id:
@@ -50,16 +51,23 @@ def heatmap_api():
                 ).fetchall()
             ]
             stats_now = _stats_by_district(conn, session_id, region)
-            week_session = get_week_ago_session(conn, session_id, crawled_at)
+            week_session, compared_to = get_week_ago_session(conn, session_id, crawled_at)
             if week_session:
                 stats_prev = _stats_by_district(conn, week_session, region)
+
+    names = list(regions[region]["districts"])
+    changed = [name for name in names if sessions.coverage_changed(region, name, compared_to)]
+    if stats_prev is not None:
+        stats_prev = {name: stat for name, stat in stats_prev.items() if name not in changed}
 
     payload = {
         "region": region,
         "regions": list(regions),
+        "compared_to": compared_to,
+        "coverage_changed": changed,
         "metric_defs": METRIC_DEFS,
         "districts": build_districts(
-            list(regions[region]["districts"]), listing_rows, stats_now, stats_prev
+            names, listing_rows, stats_now, stats_prev
         ),
     }
     return _ctx.cacheable_json(_ctx.serialize_api_value(payload), max_age=300)

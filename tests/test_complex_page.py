@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,6 +40,10 @@ class ComplexPageTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        # 상대 날짜로 만든 자료가 실제 수집 범위 변경일에 걸리지 않게 한다
+        patcher = mock.patch("insights.sessions.COVERAGE_CHANGED_ON", "2000-01-01")
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with self.db.get_connection() as conn:
             for table in ("listings", "crawl_history", "crawl_region_stats", "crawl_building_stats"):
                 conn.execute(f"DELETE FROM {table}")
@@ -132,13 +137,27 @@ class ComplexPageTest(unittest.TestCase):
         stats = self._get(district=DISTRICT, building_name=COMPLEX).get_json()["stats"]
         self.assertIsNone(stats["week_ago_count"])
 
-    def test_week_ago_session_ignores_sessions_outside_12h_window(self):
-        old_at = self._session("s-3d", 3)  # 7일 전 ±12h 밖
+    def test_week_ago_session_ignores_sessions_far_from_a_week_ago(self):
+        old_at = self._session("s-3d", 3)  # 7일 전과 하루 넘게 차이
         self._building_stat("s-3d", old_at, 9)
         now_at = self._session("s-now", 0)
         self._listing("a0", "s-now", now_at, price_value=100000)
         stats = self._get(district=DISTRICT, building_name=COMPLEX).get_json()["stats"]
         self.assertIsNone(stats["week_ago_count"])
+
+    def test_missed_day_falls_back_and_reports_days(self):
+        self._building_stat("s-8d", self._session("s-8d", 8), 9)
+        self._listing("a0", "s-now", self._session("s-now", 0), price_value=100000)
+        data = self._get(district=DISTRICT, building_name=COMPLEX).get_json()
+        self.assertEqual(data["stats"]["week_ago_count"], 9)
+        self.assertEqual(data["compared_to"]["days"], 8)
+
+    def test_week_ago_count_is_blank_across_a_coverage_change(self):
+        self._building_stat("s-7d", self._session("s-7d", 7), 9)
+        self._listing("a0", "s-now", self._session("s-now", 0), price_value=100000)
+        with mock.patch("insights.sessions.coverage_changed", return_value=True):
+            data = self._get(district=DISTRICT, building_name=COMPLEX).get_json()
+        self.assertIsNone(data["stats"]["week_ago_count"])
 
     def test_week_ago_count_is_zero_when_session_has_no_row_for_complex(self):
         self._session("s-old", 7)
